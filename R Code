@@ -1,0 +1,124 @@
+install.packages(c("quanteda", "quanteda.textstats", "tidytext", "tidylo", "rvest", "conflicted"))
+
+library(tidyverse)
+library(quanteda)
+library(quanteda.textstats)
+library(conflicted)
+conflict_prefer("select", "dplyr")
+conflict_prefer("filter", "dplyr")
+conflict_prefer("rename", "dplyr")
+conflict_prefer("slice", "dplyr")
+
+# 1. Load messages (needs sg_messages_scraped.csv in your working folder)
+msgs <- read_csv("sg_messages_scraped.csv") |>
+  filter(!is.na(raw_text), str_count(raw_text, "\\S+") > 50) |>
+  mutate(msg_id = sprintf("%s_%d", day, year))
+
+# 2. Dictionary
+dict <- dictionary(list(
+  SEC_A = c("threat*", "instabilit*", "insecurity", "exacerbat*", "peace and security"),
+  SEC_B = c("terroris*", "extremis*", "armed group*", "militia*", "boko haram", "isil", "da'esh"),
+  SEC_C = c("organized crime", "organised crime", "criminal network*", "traffick*", "smuggl*",
+            "illicit", "prosecut*", "law enforcement", "perpetrator*"),
+  SEC_D = c("border*", "migra*", "sovereignty", "interdict*", "detention"),
+  SEC_E = c("sanction*", "security council", "mandate*", "monitoring"),
+  HR_1  = c("dignity", "human rights", "universal declaration", "inalienable", "equal*"),
+  HR_2  = c("victim*", "survivor*", "protect*", "rehabilitat*", "assistance"),
+  HR_3  = c("legacy", "legacies", "memor*", "remembr*", "racism", "discriminat*",
+            "reparat*", "descendant*", "education"),
+  MOR   = c("moral*", "ethic*", "shame*", "abhorrent", "atrocit*", "evil", "inhuman*",
+            "barbar*", "crime* against humanity", "scourge", "stain", "conscience",
+            "never again", "justice")
+))
+sec_codes <- c("SEC_A", "SEC_B", "SEC_C", "SEC_D", "SEC_E")
+mor_codes <- c("HR_1", "HR_2", "HR_3", "MOR")
+
+# 3. Sentences and coding
+corp  <- corpus(msgs, docid_field = "msg_id", text_field = "raw_text")
+sents <- corpus_reshape(corp, to = "sentences")
+toks  <- sents |> tokens(remove_punct = TRUE, remove_numbers = TRUE) |> tokens_tolower()
+
+hits <- toks |>
+  tokens_lookup(dict, exclusive = TRUE) |>
+  dfm(tolower = FALSE) |>
+  convert(to = "data.frame") |>
+  as_tibble() |>
+  rename(sent_id = doc_id)
+names(hits)[-1] <- toupper(names(hits)[-1])
+for (cd in c(sec_codes, mor_codes)) if (!cd %in% names(hits)) hits[[cd]] <- 0
+
+sent <- docvars(sents) |>
+  as_tibble() |>
+  mutate(sent_id  = docnames(sents),
+         msg_id   = str_remove(docnames(sents), "\\.\\d+$"),
+         sentence = as.character(sents)) |>
+  left_join(hits, by = "sent_id") |>
+  mutate(
+    sec   = rowSums(across(all_of(sec_codes))) > 0,
+    mor   = rowSums(across(all_of(mor_codes))) > 0,
+    frame = case_when(sec & mor ~ "Both", sec ~ "Securitization",
+                      mor ~ "Moralization", TRUE ~ "Neither")
+  )
+
+# 5. Message-level shares
+by_msg <- sent |>
+  group_by(msg_id, day, year, sg, source_type) |>
+  summarise(n_sent = n(), share_sec = mean(sec), share_mor = mean(mor),
+            share_both = mean(sec & mor), .groups = "drop")
+
+head(by_msg)
+
+# ------------------------------------------------------------
+# 4. VALIDATE BEFORE YOU TRUST IT (do this once)
+#    Hand-code a random sample, then compare to the dictionary.
+# ------------------------------------------------------------
+set.seed(1)
+sent |> slice_sample(n = 60) |>
+  dplyr::select(sent_id, sentence, dict_sec = sec, dict_mor = mor) |>
+  mutate(human_sec = NA, human_mor = NA) |>
+  write_csv("validation_sample.csv")
+
+# After hand-coding, load it back and check how often the dictionary agrees:
+v <- read_csv("validation_sample.csv")
+mean(v$dict_sec == v$human_sec); mean(v$dict_mor == v$human_mor)
+precision <- sum(v$dict_sec & v$human_sec) / sum(v$dict_sec)
+recall    <- sum(v$dict_sec & v$human_sec) / sum(v$human_sec)
+
+by_msg <- sent |>
+  group_by(msg_id, day, year, sg, source_type) |>
+  summarise(n_sent = n(),
+            share_sec = mean(sec),
+            share_mor = mean(mor),
+            share_both = mean(sec & mor),
+            .groups = "drop")
+
+# ------------------------------------------------------------
+# 6. VISUALIZATIONS
+# ------------------------------------------------------------
+theme_set(theme_minimal(base_size = 13) +
+            theme(plot.title = element_text(face = "bold"),
+                  panel.grid.minor = element_blank(), legend.position = "bottom"))
+cols <- c("Securitization" = "#B5442E", "Moralization" = "#2E6F8E")
+day_lab <- c(Mar25 = "March 25 (transatlantic)", Dec2 = "December 2 (contemporary)")
+
+# 6a. Headline: share of sentences by frame, each dot is one message
+p1 <- by_msg |>
+  pivot_longer(c(share_sec, share_mor), names_to = "frame", values_to = "share") |>
+  mutate(frame = recode(frame, share_sec = "Securitization", share_mor = "Moralization")) |>
+  ggplot(aes(day, share, fill = frame, color = frame)) +
+  geom_boxplot(alpha = 0.25, outlier.shape = NA, position = position_dodge(0.8)) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8), alpha = 0.8) +
+  scale_x_discrete(labels = day_lab) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = cols) + scale_color_manual(values = cols) +
+  labs(title = "Securitization vs. moralization in SG messages",
+       x = NULL, y = "Share of sentences", fill = NULL, color = NULL)
+
+# 6b. Each message in "frame space": the clearest picture of your argument
+p2 <- ggplot(by_msg, aes(share_mor, share_sec, color = day)) +
+  geom_point(size = 3, alpha = 0.85) +
+  geom_text(aes(label = year), vjust = -0.9, size = 3, check_overlap = TRUE, show.legend = FALSE) +
+  scale_x_continuous(labels = scales::percent) + scale_y_continuous(labels = scales::percent) +
+  scale_color_manual(values = c(Mar25 = "#2E6F8E", Dec2 = "#B5442E"), labels = day_lab) +
+  labs(title = "Each message by frame", x = "Moralization (share of sentences)",
+       y = "Securitization (share of sentences)", color = NULL)
